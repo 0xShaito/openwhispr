@@ -17,6 +17,105 @@ import { syncService } from "../services/SyncService.js";
 
 const REASONING_CACHE_TTL = 30000; // 30 seconds
 const REALTIME_MODELS = new Set(["gpt-4o-mini-transcribe", "gpt-4o-transcribe"]);
+const OPENROUTER_AUDIO_FORMATS = new Set([
+  "wav",
+  "mp3",
+  "aac",
+  "ogg",
+  "flac",
+  "m4a",
+  "pcm16",
+  "pcm24",
+]);
+
+function isOpenRouterTranscriptionEndpoint(endpoint) {
+  try {
+    const host = new URL(endpoint).hostname.toLowerCase();
+    return host === "openrouter.ai" || host.endsWith(".openrouter.ai");
+  } catch {
+    return typeof endpoint === "string" && endpoint.toLowerCase().includes("openrouter.ai");
+  }
+}
+
+function normalizeOpenRouterTranscriptionModel(model) {
+  const trimmed = (model || "").trim();
+  if (!trimmed) return "openai/gpt-4o-mini-transcribe";
+  if (trimmed.includes("/")) return trimmed;
+  if (
+    trimmed === "gpt-4o-mini-transcribe" ||
+    trimmed === "gpt-4o-transcribe" ||
+    trimmed === "whisper-1"
+  ) {
+    return `openai/${trimmed}`;
+  }
+  return trimmed;
+}
+
+function getAudioFormatFromMimeType(mimeType) {
+  const normalized = (mimeType || "").split(";")[0].trim().toLowerCase();
+  if (normalized.includes("wav")) return "wav";
+  if (normalized.includes("mpeg") || normalized.includes("mp3")) return "mp3";
+  if (normalized.includes("aiff") || normalized.includes("aif")) return "aiff";
+  if (normalized.includes("aac")) return "aac";
+  if (normalized.includes("ogg")) return "ogg";
+  if (normalized.includes("flac")) return "flac";
+  if (normalized.includes("mp4") || normalized.includes("m4a")) return "m4a";
+  if (normalized.includes("webm")) return "webm";
+  return "webm";
+}
+
+function arrayBufferToBase64(buffer) {
+  const bytes = new Uint8Array(buffer);
+  const chunkSize = 0x8000;
+  let binary = "";
+  for (let i = 0; i < bytes.length; i += chunkSize) {
+    binary += String.fromCharCode(...bytes.subarray(i, i + chunkSize));
+  }
+  return btoa(binary);
+}
+
+function audioBufferToMonoWavBlob(audioBuffer) {
+  const sampleRate = audioBuffer.sampleRate;
+  const length = audioBuffer.length;
+  const samples = new Int16Array(length);
+
+  for (let i = 0; i < length; i++) {
+    let mixed = 0;
+    for (let channel = 0; channel < audioBuffer.numberOfChannels; channel++) {
+      mixed += audioBuffer.getChannelData(channel)[i] || 0;
+    }
+    mixed /= Math.max(audioBuffer.numberOfChannels, 1);
+    const clamped = Math.max(-1, Math.min(1, mixed));
+    samples[i] = clamped < 0 ? clamped * 0x8000 : clamped * 0x7fff;
+  }
+
+  const dataSize = samples.length * 2;
+  const buffer = new ArrayBuffer(44 + dataSize);
+  const view = new DataView(buffer);
+
+  const writeString = (offset, str) => {
+    for (let i = 0; i < str.length; i++) {
+      view.setUint8(offset + i, str.charCodeAt(i));
+    }
+  };
+
+  writeString(0, "RIFF");
+  view.setUint32(4, 36 + dataSize, true);
+  writeString(8, "WAVE");
+  writeString(12, "fmt ");
+  view.setUint32(16, 16, true);
+  view.setUint16(20, 1, true);
+  view.setUint16(22, 1, true);
+  view.setUint32(24, sampleRate, true);
+  view.setUint32(28, sampleRate * 2, true);
+  view.setUint16(32, 2, true);
+  view.setUint16(34, 16, true);
+  writeString(36, "data");
+  view.setUint32(40, dataSize, true);
+  new Int16Array(buffer, 44).set(samples);
+
+  return new Blob([buffer], { type: "audio/wav" });
+}
 
 function resolveReasoningRoute(text, settings, agentName) {
   const cleanupReachable =
@@ -1277,6 +1376,40 @@ registerProcessor("pcm-streaming-processor", PCMStreamingProcessor);
     return result;
   }
 
+  async prepareOpenRouterAudioPayload(audioBlob) {
+    let sourceBlob = audioBlob;
+    let format = getAudioFormatFromMimeType(sourceBlob.type);
+    let converted = false;
+
+    if (!OPENROUTER_AUDIO_FORMATS.has(format)) {
+      const AudioContextCtor = window.AudioContext || window.webkitAudioContext;
+      if (!AudioContextCtor) {
+        throw new Error(
+          `OpenRouter transcription requires ${format} audio to be converted to WAV, but this browser does not expose AudioContext.`
+        );
+      }
+
+      const inputBuffer = await audioBlob.arrayBuffer();
+      const audioContext = new AudioContextCtor();
+      try {
+        const decoded = await audioContext.decodeAudioData(inputBuffer.slice(0));
+        sourceBlob = audioBufferToMonoWavBlob(decoded);
+        format = "wav";
+        converted = true;
+      } finally {
+        audioContext.close?.().catch(() => {});
+      }
+    }
+
+    const buffer = await sourceBlob.arrayBuffer();
+    return {
+      data: arrayBufferToBase64(buffer),
+      format,
+      size: sourceBlob.size,
+      converted,
+    };
+  }
+
   async processWithOpenWhisprCloud(audioBlob, metadata = {}) {
     if (!navigator.onLine) {
       const err = new Error("You're offline. Cloud transcription requires an internet connection.");
@@ -1426,6 +1559,11 @@ registerProcessor("pcm-streaming-processor", PCMStreamingProcessor);
 
       const apiKey = await this.getAPIKey();
       const optimizedAudio = audioBlob;
+      const endpoint = this.getTranscriptionEndpoint();
+      const isOpenRouterEndpoint = isOpenRouterTranscriptionEndpoint(endpoint);
+      const requestModel = isOpenRouterEndpoint
+        ? normalizeOpenRouterTranscriptionModel(model)
+        : model;
 
       const formData = new FormData();
       // Determine the correct file extension based on the blob type
@@ -1454,13 +1592,11 @@ registerProcessor("pcm-streaming-processor", PCMStreamingProcessor);
       );
 
       formData.append("file", optimizedAudio, `audio.${extension}`);
-      formData.append("model", model);
+      formData.append("model", requestModel);
 
       if (language) {
         formData.append("language", language);
       }
-
-      const endpoint = this.getTranscriptionEndpoint();
 
       // Groq rejects prompts > 896 chars (incl. when reached via "custom" provider).
       // 890 leaves margin for UTF-16 vs codepoint counting drift.
@@ -1486,7 +1622,8 @@ registerProcessor("pcm-streaming-processor", PCMStreamingProcessor);
         formData.append("prompt", dictionaryPrompt);
       }
 
-      const shouldStream = this.shouldStreamTranscription(model, provider);
+      const shouldStream =
+        !isOpenRouterEndpoint && this.shouldStreamTranscription(requestModel, provider);
       if (shouldStream) {
         formData.append("stream", "true");
       }
@@ -1537,9 +1674,10 @@ registerProcessor("pcm-streaming-processor", PCMStreamingProcessor);
         {
           endpoint,
           shouldStream,
-          model,
+          model: requestModel,
           provider,
           isCustomEndpoint,
+          isOpenRouterEndpoint,
           hasApiKey: !!apiKey,
         },
         "transcription"
@@ -1557,21 +1695,60 @@ registerProcessor("pcm-streaming-processor", PCMStreamingProcessor);
           endpoint,
           method: "POST",
           hasAuthHeader: !!apiKey,
-          formDataFields: [
-            "file",
-            "model",
-            language && language !== "auto" ? "language" : null,
-            shouldStream ? "stream" : null,
-          ].filter(Boolean),
+          requestType: isOpenRouterEndpoint ? "json" : "multipart",
+          fields: isOpenRouterEndpoint
+            ? ["input_audio", "model", language ? "language" : null].filter(Boolean)
+            : [
+                "file",
+                "model",
+                language && language !== "auto" ? "language" : null,
+                shouldStream ? "stream" : null,
+              ].filter(Boolean),
         },
         "transcription"
       );
 
-      const response = await fetch(endpoint, {
-        method: "POST",
-        headers,
-        body: formData,
-      });
+      let response;
+      if (isOpenRouterEndpoint) {
+        const openRouterAudio = await this.prepareOpenRouterAudioPayload(optimizedAudio);
+        const body = {
+          input_audio: {
+            data: openRouterAudio.data,
+            format: openRouterAudio.format,
+          },
+          model: requestModel,
+        };
+        if (language) {
+          body.language = language;
+        }
+
+        logger.debug(
+          "OpenRouter transcription payload prepared",
+          {
+            endpoint,
+            model: requestModel,
+            audioFormat: openRouterAudio.format,
+            audioSize: openRouterAudio.size,
+            convertedAudio: openRouterAudio.converted,
+          },
+          "transcription"
+        );
+
+        response = await fetch(endpoint, {
+          method: "POST",
+          headers: {
+            ...headers,
+            "Content-Type": "application/json",
+          },
+          body: JSON.stringify(body),
+        });
+      } else {
+        response = await fetch(endpoint, {
+          method: "POST",
+          headers,
+          body: formData,
+        });
+      }
 
       const responseContentType = response.headers.get("content-type") || "";
 
@@ -1684,7 +1861,7 @@ registerProcessor("pcm-streaming-processor", PCMStreamingProcessor);
         logger.info(
           "Transcription returned empty - check audio input",
           {
-            model,
+            model: requestModel,
             provider,
             endpoint,
             blobSize: audioBlob.size,

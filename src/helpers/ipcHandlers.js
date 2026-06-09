@@ -77,9 +77,146 @@ const AUDIO_MIME_TYPES = {
   aac: "audio/aac",
 };
 
+const OPENROUTER_AUDIO_FORMATS = new Set([
+  "wav",
+  "mp3",
+  "aac",
+  "ogg",
+  "flac",
+  "m4a",
+  "pcm16",
+  "pcm24",
+]);
+
 const CLOUD_INLINE_LIMIT = 4 * 1024 * 1024;
 const CLOUD_CHUNK_CONCURRENCY = 5;
 const CLOUD_CHUNK_SEGMENT_SECONDS = 240;
+
+function isOpenRouterTranscriptionEndpoint(endpoint) {
+  try {
+    const host = new URL(endpoint).hostname.toLowerCase();
+    return host === "openrouter.ai" || host.endsWith(".openrouter.ai");
+  } catch {
+    return typeof endpoint === "string" && endpoint.toLowerCase().includes("openrouter.ai");
+  }
+}
+
+function normalizeOpenRouterTranscriptionModel(model) {
+  const trimmed = (model || "").trim();
+  if (!trimmed) return "openai/gpt-4o-mini-transcribe";
+  if (trimmed.includes("/")) return trimmed;
+  if (
+    trimmed === "gpt-4o-mini-transcribe" ||
+    trimmed === "gpt-4o-transcribe" ||
+    trimmed === "whisper-1"
+  ) {
+    return `openai/${trimmed}`;
+  }
+  return trimmed;
+}
+
+function getOpenRouterAudioFormat(fileName, contentType) {
+  const ext = path
+    .extname(fileName || "")
+    .toLowerCase()
+    .replace(".", "");
+  if (ext === "mp3" || ext === "mpeg") return "mp3";
+  if (ext === "wav") return "wav";
+  if (ext === "aiff" || ext === "aif") return "aiff";
+  if (ext === "aac") return "aac";
+  if (ext === "ogg" || ext === "oga") return "ogg";
+  if (ext === "flac") return "flac";
+  if (ext === "m4a" || ext === "mp4") return "m4a";
+  if (ext === "webm") return "webm";
+
+  const mime = (contentType || "").split(";")[0].trim().toLowerCase();
+  if (mime.includes("mpeg") || mime.includes("mp3")) return "mp3";
+  if (mime.includes("wav")) return "wav";
+  if (mime.includes("aiff") || mime.includes("aif")) return "aiff";
+  if (mime.includes("aac")) return "aac";
+  if (mime.includes("ogg")) return "ogg";
+  if (mime.includes("flac")) return "flac";
+  if (mime.includes("m4a") || mime.includes("mp4")) return "m4a";
+  if (mime.includes("webm")) return "webm";
+  return "webm";
+}
+
+async function prepareOpenRouterAudioInput({ buffer, filePath, fileName, contentType }) {
+  let audioBuffer = Buffer.isBuffer(buffer) ? buffer : Buffer.from(buffer);
+  let format = getOpenRouterAudioFormat(fileName, contentType);
+  let converted = false;
+
+  if (OPENROUTER_AUDIO_FORMATS.has(format)) {
+    return { data: audioBuffer.toString("base64"), format, size: audioBuffer.length, converted };
+  }
+
+  const { convertToWav } = require("./ffmpegUtils");
+  const jobId = `${Date.now()}-${crypto.randomBytes(4).toString("hex")}`;
+  const tmpInputPath =
+    filePath ||
+    path.join(
+      os.tmpdir(),
+      `ow-openrouter-${jobId}.${format && format !== "webm" ? format : "webm"}`
+    );
+  const tmpWavPath = path.join(os.tmpdir(), `ow-openrouter-${jobId}.wav`);
+  const shouldRemoveInput = !filePath;
+
+  try {
+    if (shouldRemoveInput) {
+      fs.writeFileSync(tmpInputPath, audioBuffer);
+    }
+    await convertToWav(tmpInputPath, tmpWavPath, { sampleRate: 16000, channels: 1 });
+    audioBuffer = fs.readFileSync(tmpWavPath);
+    format = "wav";
+    converted = true;
+    return { data: audioBuffer.toString("base64"), format, size: audioBuffer.length, converted };
+  } finally {
+    if (shouldRemoveInput) fs.rmSync(tmpInputPath, { force: true });
+    fs.rmSync(tmpWavPath, { force: true });
+  }
+}
+
+async function postOpenRouterTranscription(url, options) {
+  const audio = await prepareOpenRouterAudioInput(options);
+  const body = {
+    input_audio: {
+      data: audio.data,
+      format: audio.format,
+    },
+    model: normalizeOpenRouterTranscriptionModel(options.model),
+  };
+  if (options.language) {
+    body.language = options.language;
+  }
+
+  debugLogger.debug(
+    "OpenRouter transcription payload prepared",
+    {
+      endpoint: url.toString(),
+      model: body.model,
+      audioFormat: audio.format,
+      audioSize: audio.size,
+      convertedAudio: audio.converted,
+    },
+    "transcription"
+  );
+
+  const response = await net.fetch(url.toString(), {
+    method: "POST",
+    headers: {
+      Authorization: `Bearer ${options.apiKey}`,
+      "Content-Type": "application/json",
+    },
+    body: JSON.stringify(body),
+    useSessionCookies: false,
+  });
+  const text = await response.text();
+  try {
+    return { statusCode: response.status, data: JSON.parse(text) };
+  } catch {
+    throw new Error(`Invalid JSON response: ${text.slice(0, 200)}`);
+  }
+}
 
 function buildMultipartBody(fileBuffer, fileName, contentType, fields = {}) {
   const boundary = `----OpenWhispr${Date.now()}`;
@@ -3644,10 +3781,11 @@ class IPCHandlers {
           } else if (provider === "custom") {
             apiKey = this.environmentManager.getCustomTranscriptionKey();
             const base = (settings?.cloudTranscriptionBaseUrl || "").trim();
+            const normalizedBase = base.replace(/\/+$/, "");
             endpoint = base
-              ? /\/audio\/(transcriptions|translations)$/i.test(base)
-                ? base
-                : `${base}/audio/transcriptions`
+              ? /\/audio\/(transcriptions|translations)$/i.test(normalizedBase)
+                ? normalizedBase
+                : `${normalizedBase}/audio/transcriptions`
               : "https://api.openai.com/v1/audio/transcriptions";
           } else {
             apiKey = this.environmentManager.getOpenAIKey();
@@ -3656,11 +3794,14 @@ class IPCHandlers {
           if (!apiKey && provider !== "custom") {
             throw new Error(`${provider} API key not configured`);
           }
+          const isOpenRouterEndpoint = isOpenRouterTranscriptionEndpoint(endpoint);
+          if (isOpenRouterEndpoint && !apiKey) {
+            throw new Error("OpenRouter API key not configured");
+          }
+          const requestModel = isOpenRouterEndpoint
+            ? normalizeOpenRouterTranscriptionModel(model)
+            : model;
 
-          const formData = new FormData();
-          formData.append("file", new Blob([buffer], { type: "audio/webm" }), "audio.webm");
-          formData.append("model", model);
-          if (language) formData.append("language", language);
           const headers = {};
           if (provider === "mistral") {
             headers["x-api-key"] = apiKey;
@@ -3668,14 +3809,42 @@ class IPCHandlers {
             headers.Authorization = `Bearer ${apiKey}`;
           }
 
-          const response = await proxyFetch(endpoint, { method: "POST", headers, body: formData });
-          if (!response.ok) {
-            const errorText = await response.text();
-            throw new Error(`${provider} API Error: ${response.status} ${errorText}`);
-          }
-          const data = await response.json();
-          if (data?.text) {
-            result = { text: data.text, source: provider, model };
+          if (isOpenRouterEndpoint) {
+            const data = await postOpenRouterTranscription(new URL(endpoint), {
+              apiKey,
+              buffer,
+              fileName: "audio.webm",
+              contentType: "audio/webm",
+              model: requestModel,
+              language,
+            });
+            if (data.statusCode !== 200) {
+              throw new Error(
+                data.data?.error?.message || data.data?.error || `API error: ${data.statusCode}`
+              );
+            }
+            if (data.data?.text) {
+              result = { text: data.data.text, source: provider, model: requestModel };
+            }
+          } else {
+            const formData = new FormData();
+            formData.append("file", new Blob([buffer], { type: "audio/webm" }), "audio.webm");
+            formData.append("model", requestModel);
+            if (language) formData.append("language", language);
+
+            const response = await proxyFetch(endpoint, {
+              method: "POST",
+              headers,
+              body: formData,
+            });
+            if (!response.ok) {
+              const errorText = await response.text();
+              throw new Error(`${provider} API Error: ${response.status} ${errorText}`);
+            }
+            const data = await response.json();
+            if (data?.text) {
+              result = { text: data.text, source: provider, model: requestModel };
+            }
           }
         }
 
@@ -6239,14 +6408,28 @@ class IPCHandlers {
             transcriptionUrl += "/audio/transcriptions";
           }
 
-          const { body, boundary } = buildMultipartBody(audioBuffer, fileName, contentType, {
-            model: model || "whisper-1",
-          });
-
           const url = new URL(transcriptionUrl);
-          const data = await postMultipart(url, body, boundary, {
-            Authorization: `Bearer ${apiKey}`,
-          });
+          const isOpenRouterEndpoint = isOpenRouterTranscriptionEndpoint(transcriptionUrl);
+          const requestModel = isOpenRouterEndpoint
+            ? normalizeOpenRouterTranscriptionModel(model)
+            : model || "whisper-1";
+          const data = isOpenRouterEndpoint
+            ? await postOpenRouterTranscription(url, {
+                apiKey,
+                buffer: audioBuffer,
+                filePath,
+                fileName,
+                contentType,
+                model: requestModel,
+              })
+            : await (() => {
+                const { body, boundary } = buildMultipartBody(audioBuffer, fileName, contentType, {
+                  model: requestModel,
+                });
+                return postMultipart(url, body, boundary, {
+                  Authorization: `Bearer ${apiKey}`,
+                });
+              })();
 
           if (data.statusCode === 401) {
             return { success: false, error: "Invalid API key. Check your key in Settings." };
